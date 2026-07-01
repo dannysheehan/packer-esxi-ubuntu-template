@@ -1,0 +1,14 @@
+# Packer runtime artifacts
+packer_cache/
+crash.log
+*.log
+output-*/
+
+# Real credentials/config - copy variables.pkrvars.hcl.example instead
+*.auto.pkrvars.hcl
+variables.pkrvars.hcl
+!variables.pkrvars.hcl.example
+
+# Editor/OS cruft
+.vscode/
+.DS_Store

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+
+# Remove old netplan setting
+echo "${SSH_PASS}" | sudo -S sh -c 'rm /etc/netplan/50-cloud-init.yaml'
+# Generate netplan setting
+echo "${SSH_PASS}" | sudo -S sh -c 'printf "# This file describes the network interfaces available on your system\n# For more information, see netplan(5).\nnetwork:\n  version: 2\n  renderer: networkd\n  ethernets:\n    ens192:\n      dhcp4: true\n      dhcp6: true\n" > /etc/netplan/01-networkd-all.yaml'
+# Remove existing networkd DUID/leases information
+echo "${SSH_PASS}" | sudo -S sh -c 'rm /run/systemd/netif/leases/*'
+
+# Update fstab with the two tmpfs partitions to meet CIS requirements
+echo "${SSH_PASS}" | sudo -S sh -c 'echo "tmpfs /dev/shm  tmpfs nodev,nosuid,noexec 0 0" >> /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'echo "tmpfs /tmp  tmpfs nodev,nosuid,noexec 0 0" >> /etc/fstab'
+# Updating /home and /var/tmp mounts to meet CIS requirements - Needed until bug in Curtin install is resolved for mounts
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/home/s/defaults/defaults,nodev,nosuid/" /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/tmp/s/defaults/defaults,nodev,nosuid,noexec/" /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/log/s/defaults/nodev,nosuid,noexec/" /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/log\/audit/s/defaults/nodev,nosuid,noexec/" /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var/s/defaults/nodev,nosuid/" /etc/fstab'
+
+# Remove cloud-init automatically create swap image entry and file
+echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/^\/swap.img/d" /etc/fstab'
+echo "${SSH_PASS}" | sudo -S sh -c 'swapoff /swap.img'
+echo "${SSH_PASS}" | sudo -S sh -c 'rm /swap.img'
+
+# Set GRUB boot parameters correctly
+echo "${SSH_PASS}" | sudo -S sh -c "sed -i /GRUB_CMDLINE_LINUX_DEFAULT/s/=.*/'=\" apparmor=1 security=apparmor audit=1 audit_backlog_limit=8192\"'/ /etc/default/grub"
+
+# Setting sshd config to enable the old ssh-rsa SHA-1 algorithm. This is
+# insecure, but is needed for compatibility with some legacy automation
+# clients that only support ssh-rsa host/pubkey auth. Remove this once
+# those clients are updated.
+echo "${SSH_PASS}" | sudo -S sh -c "echo 'PubkeyAcceptedKeyTypes +ssh-rsa' >> /etc/ssh/sshd_config"
+
+# Small delay to ensure all cloud-init config is complete in the background before Packer removes this script and shuts server down
+sleep 20s

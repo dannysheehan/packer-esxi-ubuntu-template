@@ -1,0 +1,14 @@
+# Copy this file to variables.auto.pkrvars.hcl (gitignored) and fill in real
+# values. Packer loads any *.auto.pkrvars.hcl in the working directory
+# automatically - no need to pass -var flags by hand.
+
+esxi_host     = "192.168.1.50"
+esxi_username = "root"
+esxi_password = "CHANGEME"
+esxi_datastore = "datastore1"
+esxi_network   = "VM Network"
+
+linux_username = "packer"
+linux_password = "packer"
+
+run_provisioning_script = false

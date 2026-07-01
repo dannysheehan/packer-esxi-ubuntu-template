@@ -1,0 +1,201 @@
+#cloud-config
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  identity:
+    hostname: poc-ubuntu2604
+    username: packer
+    # Throwaway password "packer" for this disposable POC VM only - do not reuse.
+    # Generated fresh with: openssl passwd -6 -salt "$(openssl rand -hex 8)" packer
+    password: $6$e5ff624c984fe732$dYpiM9KqRoAW2uITNmWCiqmi9Xr6oR.b8Xl.qvWgDJi92yoEtKTCVLHqhmCv/5U8TCq.476heiD4S50NKXB9A0
+  storage:
+    config:
+    ### CIS-driven LVM layout: separate volumes for /, /home, /var,
+    ### /var/tmp, /var/log, /var/log/audit, /opt, and swap.
+    ### Disk setup
+    - type: disk
+      ptable: gpt
+      path: /dev/sda
+      wipe: superblock
+      preserve: false
+      name: ''
+      grub_device: true
+      id: disk-sda
+    ### Partition setup
+    - type: partition
+      device: disk-sda
+      size: 1M
+      flag: bios_grub
+      number: 1
+      preserve: false
+      id: partition-0
+    - type: partition
+      device: disk-sda
+      size: 1G
+      wipe: superblock
+      flag: ''
+      number: 2
+      preserve: false
+      id: partition-1
+    - type: partition
+      device: disk-sda
+      size: -1
+      wipe: superblock
+      flag: ''
+      number: 3
+      preserve: false
+      id: partition-2
+    ### VG setup
+    - type: lvm_volgroup
+      name: vg_local
+      devices:
+        - partition-2
+      preserve: false
+      id: vg_local
+    ### LV Setup
+    - type: lvm_partition
+      name: lv_home
+      volgroup: vg_local
+      size: 5G
+      preserve: false
+      id: lv_home
+    - type: lvm_partition
+      name: lv_var
+      volgroup: vg_local
+      size: 5G
+      preserve: false
+      id: lv_var
+    - type: lvm_partition
+      name: lv_var_tmp
+      volgroup: vg_local
+      size: 5G
+      preserve: false
+      id: lv_var_tmp
+    - type: lvm_partition
+      name: lv_var_log
+      volgroup: vg_local
+      size: 5G
+      preserve: false
+      id: lv_var_log
+    - type: lvm_partition
+      name: lv_var_log_audit
+      volgroup: vg_local
+      size: 5G
+      preserve: false
+      id: lv_var_log_audit
+    - type: lvm_partition
+      name: lv_swap
+      volgroup: vg_local
+      size: 1G
+      preserve: false
+      id: lv_swap
+    - type: lvm_partition
+      name: lv_opt
+      volgroup: vg_local
+      size: 10G
+      preserve: false
+      id: lv_opt
+    - type: lvm_partition
+      name: lv_root
+      volgroup: vg_local
+      size: -1
+      preserve: false
+      id: lv_root
+    ### Format partitions
+    - type: format
+      fstype: xfs
+      volume: partition-1
+      preserve: false
+      id: format_boot
+    - type: format
+      fstype: xfs
+      volume: lv_home
+      preserve: false
+      id: format_home
+    - type: format
+      fstype: xfs
+      volume: lv_var
+      preserve: false
+      id: format_var
+    - type: format
+      fstype: xfs
+      volume: lv_var_tmp
+      preserve: false
+      id: format_var_tmp
+    - type: format
+      fstype: xfs
+      volume: lv_var_log
+      preserve: false
+      id: format_var_log
+    - type: format
+      fstype: xfs
+      volume: lv_var_log_audit
+      preserve: false
+      id: format_var_log_audit
+    - type: format
+      fstype: xfs
+      volume: lv_opt
+      preserve: false
+      id: format_opt
+    - type: format
+      fstype: swap
+      volume: lv_swap
+      preserve: false
+      id: format_swap
+    - type: format
+      fstype: xfs
+      volume: lv_root
+      preserve: false
+      id: format_root
+    ### Mounts
+    - type: mount
+      device: format_boot
+      path: /boot
+      id: mount_boot
+    - type: mount
+      device: format_home
+      path: /home
+      id: mount_home
+    - type: mount
+      device: format_var
+      path: /var
+      id: mount_var
+    - type: mount
+      device: format_var_tmp
+      path: /var/tmp
+      id: mount_var_tmp
+    - type: mount
+      device: format_var_log
+      path: /var/log
+      id: mount_var_log
+    - type: mount
+      device: format_var_log_audit
+      path: /var/log/audit
+      id: mount_var_log_audit
+    - type: mount
+      device: format_opt
+      path: /opt
+      id: mount_opt
+    - type: mount
+      device: format_swap
+      path: swap
+      id: mount_swap
+    - type: mount
+      device: format_root
+      path: /
+      id: mount_root
+  early-commands:
+    - sudo systemctl stop ssh
+    - sudo systemctl disable ssh
+  ssh:
+    install-server: true
+    allow-pw: true
+  packages:
+    - openssh-server
+    - open-vm-tools
+  late-commands:
+    - sudo systemctl start open-vm-tools
+    - sudo systemctl enable ssh
+    - sudo systemctl start ssh
