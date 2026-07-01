@@ -225,6 +225,8 @@ filled in.
 | `linux_password` | `packer` | Disposable — see "Security notes". |
 | `commit_id` | `poc` | Appended to the VM name so repeat builds don't collide. |
 | `run_provisioning_script` | `false` | See "Provisioning" below. |
+| `update_packages` | `true` | Bake a full `apt-get dist-upgrade` into the image (runs first). Set `false` for offline/reproducible builds. |
+| `enable_legacy_ssh_rsa` | `false` | Opt-in to the insecure `ssh-rsa` sshd workaround in `scripts/ubuntu_2604`. |
 
 ## Running the ESXi Build
 
@@ -348,6 +350,14 @@ dropped:
   separate volumes for `/`, `/home`, `/var`, `/var/tmp`, `/var/log`,
   `/var/log/audit`, `/opt`, and swap.
 - **Kept, disabled by default**: `scripts/ubuntu_2604` (see "Provisioning").
+- **Kept, on by default**: a full `apt-get dist-upgrade` as the first
+  provisioner (`update_packages`, default `true`), so clones ship patched
+  rather than at the ISO's package level. It runs noninteractively and uses
+  `dist-upgrade` so kernel updates aren't held back. There is intentionally no
+  mid-build reboot — a new kernel takes effect on the clone's first boot; add a
+  reboot after the update block only if a later step must run on the new kernel
+  (e.g. DKMS). The image is only as current as its build, so rebuild
+  periodically to re-baseline.
 - **Left out**: any internal package mirror or internal CA certificates (uses
   the public `releases.ubuntu.com` ISO and cloud-init's default mirror
   selection), any internal automation-account provisioning, and any

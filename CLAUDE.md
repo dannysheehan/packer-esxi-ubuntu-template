@@ -88,10 +88,24 @@ overrides.
   cleanup provisioner. The script is platform-neutral (it discovers the primary
   NIC from the default route rather than assuming the VMware `ens192` name, and
   has no VMware-specific commands), so it applies the same CIS fstab/GRUB/sshd
-  changes on QEMU as on ESXi. The QEMU build separately installs
-  `qemu-guest-agent` and purges `open-vm-tools` in its own provisioner; do not
-  start the agent during the Packer run unless a QEMU guest-agent channel is
-  also attached.
+  changes on QEMU as on ESXi. The script is platform-neutral: its netplan
+  matches any `en*` NIC by glob (not the VMware `ens192` name, not a pinned
+  interface) and it has no VMware-specific commands. The QEMU build separately
+  installs `qemu-guest-agent` and purges `open-vm-tools` in its own provisioner;
+  do not start the agent during the Packer run unless a QEMU guest-agent channel
+  is also attached.
+- **Package updates are baked in, before hardening.** Both builds run a full
+  `apt-get dist-upgrade` as their *first* provisioner (gated by
+  `var.update_packages`, default `true`) so clones ship patched rather than at
+  the ISO's package level. It runs noninteractively (`DEBIAN_FRONTEND` +
+  `--force-conf{def,old}` + `NEEDRESTART_MODE=a`) so a conffile/needrestart
+  prompt can't hang the headless build, and uses `dist-upgrade` (not `upgrade`)
+  so kernel updates aren't silently held back. **Reboot caveat:** a new kernel
+  is common but there's intentionally no mid-build reboot — the clone boots it
+  on first boot, and nothing later in the build needs it running. If you add a
+  step that must run on the new kernel (DKMS, etc.), insert a `restart`/reboot
+  provisioner *after* the update block. The image is only as current as its
+  build time, so rebuild periodically to re-baseline.
 - **No fixed MAC address, no CI concurrency handling** — this is a
   single-operator local tool, not a shared pipeline. Don't add that kind of
   machinery back in without a reason.

@@ -14,3 +14,6 @@ qemu_disk_size   = "61440M"
 run_provisioning_script = false
 # Opt-in to the insecure ssh-rsa workaround inside that script (default off).
 enable_legacy_ssh_rsa = false
+# Full apt dist-upgrade during the build (default true). Set false for an
+# offline build or to pin an exact reproducible package set.
+update_packages = true

@@ -57,3 +57,9 @@ variable "enable_legacy_ssh_rsa" {
   default     = false
   description = "Opt-in to the insecure `PubkeyAcceptedKeyTypes +ssh-rsa` sshd workaround in ../../scripts/ubuntu_2604. Off by default; only enable for legacy automation clients that cannot do rsa-sha2/ed25519. Ignored unless run_provisioning_script is true."
 }
+
+variable "update_packages" {
+  type        = bool
+  default     = true
+  description = "Run a full apt dist-upgrade during the build so the image ships patched instead of at the ISO's package level. Set false for an offline build or to pin an exact reproducible package set. The image reflects the patch level at build time, so rebuild periodically to re-baseline."
+}

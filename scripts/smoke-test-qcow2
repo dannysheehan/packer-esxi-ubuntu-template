@@ -165,6 +165,15 @@ if pkg_installed open-vm-tools; then report "open-vm-tools absent" 1; else repor
 [ -s /etc/machine-id ]; report "machine-id regenerated (non-empty)" $?
 ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; report "ssh host keys regenerated" $?
 
+# Package DB consistency after the build's dist-upgrade. We check for a BROKEN /
+# half-configured state, not "0 updates pending" - that count drifts as the
+# archive publishes new packages and would make the test flake over time.
+[ -z "$(dpkg --audit 2>/dev/null)" ]; report "no broken/half-configured packages" $?
+# Informational only (not pass/fail): how many upgrades are pending right now. A
+# freshly built image is ~0; the number grows the longer ago it was built.
+pending=$(apt-get -s -o Debug::NoLocking=true dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+echo "  [INFO] pending package upgrades right now: ${pending:-0}"
+
 exit "$fail"
 CHECKS
 

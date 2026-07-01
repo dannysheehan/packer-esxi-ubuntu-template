@@ -71,6 +71,35 @@ source "vsphere-iso" "ub_2604" {
 build {
   sources = ["sources.vsphere-iso.ub_2604"]
 
+  // --- Patch the base OS (runs first) ----------------------------------------
+  // Bake current package updates into the template so every clone starts patched,
+  // not at the (possibly months-old) ISO's package level. Gated by
+  // update_packages (default true). Learning notes on the flags:
+  //   * cloud-init status --wait first: on first boot cloud-init / apt timers can
+  //     still hold the dpkg lock; wait so apt-get doesn't fail on a locked dpkg.
+  //   * dist-upgrade, NOT `upgrade`: plain `upgrade` refuses to install packages
+  //     that need new dependencies, so it silently skips kernel updates -
+  //     dist-upgrade pulls them in, which is what a full patch needs.
+  //   * DEBIAN_FRONTEND=noninteractive + Dpkg::Options=--force-conf{def,old}:
+  //     auto-answer any changed-config-file prompt (keep the existing file)
+  //     instead of hanging this headless build on an interactive question.
+  //   * NEEDRESTART_MODE=a: let needrestart auto-restart services rather than
+  //     popping its interactive "which services to restart?" menu mid-apt.
+  //   * autoremove --purge: drop packages orphaned by the upgrade (old kernels).
+  //   * No mid-build reboot: a new kernel takes effect on the clone's first boot
+  //     and nothing later here needs it running. Add a reboot only if a later
+  //     step must run on the new kernel (e.g. DKMS module builds).
+  provisioner "shell" {
+    environment_vars = ["SSH_PASS=${var.linux_password}"]
+    inline = [
+      "if [ \"${var.update_packages}\" != \"true\" ]; then echo 'update_packages=false - skipping OS update'; exit 0; fi",
+      "cloud-init status --wait || true",
+      "echo \"$SSH_PASS\" | sudo -S apt-get update",
+      "echo \"$SSH_PASS\" | sudo -S NEEDRESTART_MODE=a DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade",
+      "echo \"$SSH_PASS\" | sudo -S apt-get -y autoremove --purge"
+    ]
+  }
+
   // Always staged so it's one flag flip away from running - not executed by
   // default. scripts/ubuntu_2604 handles: netplan cleanup, CIS fstab options,
   // GRUB apparmor/audit params, and the legacy ssh-rsa sshd workaround.
