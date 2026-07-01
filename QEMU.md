@@ -233,10 +233,67 @@ BOOT_WAIT=360 MEM_MB=4096 CPUS=4 ./scripts/smoke-test-qcow2
 
 ---
 
+## Power an image on and off
+
+The smoke test boots, checks, and shuts down in one shot. When you instead want
+to **leave a VM running** and log into it, use `scripts/qcow2-power`:
+
+```sh
+./scripts/qcow2-power on         # boot newest built image (headless, SSH forwarded)
+./scripts/qcow2-power status     # RUNNING pid=... port=2222 image=...
+./scripts/qcow2-power ssh        # log in (packer / packer)
+./scripts/qcow2-power console    # tail the serial console
+./scripts/qcow2-power off        # clean ACPI shutdown
+```
+
+Boot a specific image, or persist changes to the image instead of a throwaway
+overlay:
+
+```sh
+./scripts/qcow2-power on templates/qemu/output-qemu-ubuntu2604-hardened/ubuntu-2604-hardened.qcow2
+WRITABLE=1 ./scripts/qcow2-power on            # changes persist to the image
+SSH_PORT=2250 MEM_MB=4096 CPUS=4 ./scripts/qcow2-power on
+```
+
+By default it boots a copy-on-write overlay, so the artifact is never modified
+and changes are discarded on `off` (unless you set `WRITABLE=1`).
+
+### The raw commands (no script)
+
+Power **on** — throwaway overlay, headless, SSH on host port 2222, with a control
+socket for a clean shutdown:
+
+```sh
+IMG=templates/qemu/output-qemu-ubuntu2604-hardened/ubuntu-2604-hardened.qcow2
+qemu-img create -f qcow2 -F qcow2 -b "$(readlink -f "$IMG")" /tmp/vm.qcow2
+
+qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m 2048 -smp 2 \
+  -drive file=/tmp/vm.qcow2,if=virtio,format=qcow2 \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net,netdev=n0 \
+  -display none -serial file:/tmp/vm-serial.log \
+  -monitor unix:/tmp/vm.monitor,server,nowait \
+  -pidfile /tmp/vm.pid -daemonize
+
+ssh -p 2222 packer@127.0.0.1        # log in (throwaway creds: packer / packer)
+```
+
+Power **off** — press the virtual ACPI power button so the guest shuts down
+cleanly (no SSH needed):
+
+```sh
+echo system_powerdown | socat - UNIX-CONNECT:/tmp/vm.monitor   # if socat is installed
+# ...or, from inside the guest:
+ssh -p 2222 packer@127.0.0.1 'sudo poweroff'
+# ...or hard-stop as a last resort:
+kill "$(cat /tmp/vm.pid)"
+```
+
+---
+
 ## Poking around by hand
 
-Sometimes you just want a shell in the image to explore. Boot an overlay
-manually and forward SSH:
+Sometimes you just want a quick shell with the console attached to your
+terminal. Boot an overlay with `-nographic`:
 
 ```sh
 # 1. Make a throwaway overlay so you don't dirty the artifact

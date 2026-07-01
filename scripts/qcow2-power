@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+#
+# Power a Packer-built qcow2 on and off as a local QEMU/KVM VM, and connect to
+# it. Unlike scripts/smoke-test-qcow2 (which boots, checks, and shuts down in one
+# shot), this leaves the VM running so you can log in and poke around.
+#
+# Usage:
+#   scripts/qcow2-power on [path/to/image.qcow2]   # boot headless, forward SSH
+#   scripts/qcow2-power off                         # clean ACPI shutdown
+#   scripts/qcow2-power status                      # is it running? where?
+#   scripts/qcow2-power ssh [-- ssh args/command]   # ssh into the running VM
+#   scripts/qcow2-power console                     # tail the serial console log
+#
+# With no image argument, `on` picks the newest qcow2 under templates/qemu/output-*/.
+#
+# By default it boots a throwaway copy-on-write OVERLAY, so the artifact is never
+# modified and changes are discarded on `off`. Set WRITABLE=1 to boot the image
+# file directly and persist changes.
+#
+# Environment overrides:
+#   SSH_PORT (2222)  SSH_USER (packer)  SSH_PASS (packer)  MEM_MB (2048)  CPUS (2)
+#   WRITABLE=1       boot the real image instead of a throwaway overlay
+
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+run_dir="${TMPDIR:-/tmp}/qcow2-power"
+state_file="${run_dir}/state"
+pidfile="${run_dir}/qemu.pid"
+monitor="${run_dir}/monitor.sock"
+serial_log="${run_dir}/serial.log"
+overlay="${run_dir}/overlay.qcow2"
+
+SSH_USER="${SSH_USER:-packer}"
+SSH_PASS="${SSH_PASS:-packer}"
+MEM_MB="${MEM_MB:-2048}"
+CPUS="${CPUS:-2}"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+is_running() {
+  [ -f "${pidfile}" ] || return 1
+  local pid; pid="$(cat "${pidfile}" 2>/dev/null || true)"
+  [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+# shellcheck source=/dev/null
+load_state() { [ -f "${state_file}" ] && . "${state_file}"; return 0; }
+
+newest_image() {
+  find "${repo_root}/templates/qemu" -path '*/output-*/*.qcow2' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -nr | awk 'NR==1{print $2}'
+}
+
+free_port() {
+  local p="$1" n=0
+  while ss -tln 2>/dev/null | grep -q ":${p} "; do
+    p=$((p + 1)); n=$((n + 1)); [ "${n}" -ge 50 ] && die "no free port near ${p}"
+  done
+  echo "${p}"
+}
+
+cmd_on() {
+  is_running && die "a VM is already running (pid $(cat "${pidfile}")). Run '$0 off' first."
+  mkdir -p "${run_dir}"
+
+  local image="${1:-}"
+  [ -z "${image}" ] && image="$(newest_image)"
+  if [ -z "${image}" ] || [ ! -f "${image}" ]; then
+    die "image not found. Pass one: $0 on path/to/image.qcow2"
+  fi
+  image="$(readlink -f "${image}")"
+
+  local disk mode
+  if [ "${WRITABLE:-0}" = "1" ]; then
+    disk="${image}"; mode="WRITABLE (changes persist to the image)"
+  else
+    rm -f "${overlay}"
+    qemu-img create -f qcow2 -F qcow2 -b "${image}" "${overlay}" >/dev/null
+    disk="${overlay}"; mode="overlay (changes discarded on 'off')"
+  fi
+
+  local accel=(-machine q35 -cpu max)
+  [ -w /dev/kvm ] && accel=(-enable-kvm -machine q35 -cpu host)
+
+  local port; port="$(free_port "${SSH_PORT:-2222}")"
+  rm -f "${monitor}"
+
+  qemu-system-x86_64 \
+    "${accel[@]}" \
+    -m "${MEM_MB}" -smp "${CPUS}" \
+    -drive file="${disk}",if=virtio,format=qcow2 \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${port}-:22" \
+    -device virtio-net,netdev=n0 \
+    -display none \
+    -serial file:"${serial_log}" \
+    -monitor "unix:${monitor},server,nowait" \
+    -pidfile "${pidfile}" \
+    -daemonize
+
+  {
+    echo "image=${image}"
+    echo "disk=${disk}"
+    echo "port=${port}"
+    echo "writable=${WRITABLE:-0}"
+  } >"${state_file}"
+
+  echo "Powered ON: ${image##*/}"
+  echo "  mode   : ${mode}"
+  echo "  ssh    : $0 ssh    (or: ssh -p ${port} ${SSH_USER}@127.0.0.1)"
+  echo "  console: $0 console"
+  echo "  off    : $0 off"
+}
+
+cmd_off() {
+  load_state
+  if ! is_running; then
+    echo "No VM is running."
+    [ "${WRITABLE:-${writable:-0}}" != "1" ] && rm -f "${overlay}"
+    rm -f "${state_file}"
+    return 0
+  fi
+  local pid; pid="$(cat "${pidfile}")"
+
+  echo "Powering OFF (ACPI shutdown) ..."
+  # Ask QEMU to press the virtual power button; the guest shuts down cleanly.
+  python3 - "${monitor}" <<'PY' 2>/dev/null || true
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+time.sleep(0.2)
+try: s.recv(4096)
+except Exception: pass
+s.sendall(b"system_powerdown\n")
+time.sleep(0.3)
+PY
+
+  # Wait for a clean exit, then escalate.
+  for _ in $(seq 1 45); do kill -0 "${pid}" 2>/dev/null || break; sleep 1; done
+  if kill -0 "${pid}" 2>/dev/null; then
+    echo "  still up after 45s, sending SIGTERM ..."; kill "${pid}" 2>/dev/null || true; sleep 3
+    kill -0 "${pid}" 2>/dev/null && { echo "  SIGKILL"; kill -9 "${pid}" 2>/dev/null || true; }
+  fi
+
+  [ "${writable:-0}" != "1" ] && rm -f "${overlay}"
+  rm -f "${state_file}" "${pidfile}" "${monitor}"
+  echo "Powered OFF."
+}
+
+cmd_status() {
+  load_state
+  if is_running; then
+    echo "RUNNING  pid=$(cat "${pidfile}")  port=${port:-?}  image=${image##*/}  writable=${writable:-0}"
+  else
+    echo "stopped"
+  fi
+}
+
+cmd_ssh() {
+  load_state
+  is_running || die "no VM running. Start one with '$0 on'."
+  command -v sshpass >/dev/null || die "sshpass not installed (apt install sshpass), or ssh in manually: ssh -p ${port} ${SSH_USER}@127.0.0.1"
+  exec sshpass -p "${SSH_PASS}" ssh -p "${port}" \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    "${SSH_USER}@127.0.0.1" "$@"
+}
+
+cmd_console() {
+  [ -f "${serial_log}" ] || die "no serial log yet; is a VM running?"
+  exec tail -f "${serial_log}"
+}
+
+action="${1:-}"; shift || true
+case "${action}" in
+  on)      cmd_on "$@" ;;
+  off)     cmd_off ;;
+  status)  cmd_status ;;
+  ssh)     [ "${1:-}" = "--" ] && shift; cmd_ssh "$@" ;;
+  console) cmd_console ;;
+  *) echo "usage: $0 {on [image]|off|status|ssh [-- args]|console}" >&2; exit 2 ;;
+esac
