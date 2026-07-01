@@ -3,6 +3,7 @@ packer_cache/
 crash.log
 *.log
 output-*/
+*.qcow2
 
 # Real credentials/config - copy variables.pkrvars.hcl.example instead
 *.auto.pkrvars.hcl

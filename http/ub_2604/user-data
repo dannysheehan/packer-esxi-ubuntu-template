@@ -9,7 +9,7 @@ autoinstall:
     username: packer
     # Throwaway password "packer" for this disposable POC VM only - do not reuse.
     # Generated fresh with: openssl passwd -6 -salt "$(openssl rand -hex 8)" packer
-    password: $6$e5ff624c984fe732$dYpiM9KqRoAW2uITNmWCiqmi9Xr6oR.b8Xl.qvWgDJi92yoEtKTCVLHqhmCv/5U8TCq.476heiD4S50NKXB9A0
+    password: "$6$e5ff624c984fe732$dYpiM9KqRoAW2uITNmWCiqmi9Xr6oR.b8Xl.qvWgDJi92yoEtKTCVLHqhmCv/5U8TCq.476heiD4S50NKXB9A0"
   storage:
     config:
     ### CIS-driven LVM layout: separate volumes for /, /home, /var,

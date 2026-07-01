@@ -1,12 +1,16 @@
-# Ubuntu 26.04 Packer Build — Standalone ESXi
+# Ubuntu 26.04 Packer Builds — Standalone ESXi and Local KVM/QEMU
 
-Builds an Ubuntu 26.04 LTS VM template on a standalone ESXi host (no vCenter
-required) using [HashiCorp Packer](https://www.packer.io/) and the
-[`vsphere-iso`](https://github.com/vmware/packer-plugin-vsphere) plugin.
+Builds Ubuntu 26.04 LTS VM images with [HashiCorp Packer](https://www.packer.io/).
+The primary path builds a VM template on a standalone ESXi host using the
+[`vsphere-iso`](https://github.com/vmware/packer-plugin-vsphere) plugin. A
+second local path builds a KVM/QEMU `qcow2` image on the workstation using the
+official [`qemu`](https://developer.hashicorp.com/packer/integrations/hashicorp/qemu)
+plugin.
 
 This started as a proof-of-concept to validate a CIS-hardened Ubuntu 26.04
 build pipeline against a home-lab ESXi host before running it anywhere that
-matters.
+matters. The QEMU build exists as a local fallback and validation path when ESXi
+licensing blocks API write operations.
 
 ## Why `vsphere-iso`, not `vmware-iso`
 
@@ -49,7 +53,8 @@ when the build reaches the ISO phase.
 
 If your host has the API firewalled or otherwise unreachable, the documented
 fallback is Packer's official `qemu` builder against KVM/QEMU instead. Not
-included here.
+included in the primary ESXi template. This repo also includes a local QEMU
+template under `templates/qemu/`.
 
 ### ESXi licensing notes
 
@@ -86,6 +91,11 @@ templates/
   variables.pkr.hcl                # all input variables
   ub_2604.pkr.hcl                  # the vsphere-iso source + build block
   variables.pkrvars.hcl.example    # copy to variables.auto.pkrvars.hcl
+  qemu/
+    main.pkr.hcl                   # qemu required_plugins block
+    variables.pkr.hcl              # local QEMU input variables
+    ub_2604_qemu.pkr.hcl           # qemu source + build block
+    variables.pkrvars.hcl.example  # optional local QEMU overrides
 http/ub_2604/
   meta-data                        # empty, required by the nocloud-net datasource
   user-data                        # cloud-init autoinstall config (CIS LVM layout)
@@ -152,6 +162,40 @@ scripts/
    from `templates/` after cloning or after changing plugin constraints, so
    Packer installs the pinned `packer-plugin-vsphere` version.
 
+### 3. The local QEMU/KVM host
+
+The QEMU build runs locally and does not contact ESXi.
+
+1. **QEMU/KVM packages**: on Ubuntu, install the local virtualization tools:
+
+   ```sh
+   sudo apt update
+   sudo apt install qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients bridge-utils cpu-checker
+   ```
+
+   The Packer build itself uses `qemu-system-x86_64` and `qemu-img`. The
+   libvirt packages are useful for local KVM administration and later image
+   testing/import workflows. These images target headless, SSH-only servers,
+   so no graphical console tooling is needed — watch a build via `serial.log`
+   (see below) and interact with the finished image over SSH.
+
+2. **KVM access**: `/dev/kvm` should exist and the user running Packer should
+   be in a group that can read/write it, commonly `kvm`.
+
+   ```sh
+   kvm-ok
+   ls -l /dev/kvm
+   groups
+   sudo usermod -aG kvm,libvirt "$USER"
+   ```
+
+   Log out and back in after changing group membership.
+
+3. **Disk space**: the output is a 60GB virtual disk image, usually sparse
+   `qcow2`, plus temporary installer/cache files.
+4. **Internet access**: required to download the Ubuntu ISO and install any
+   packages during the guest build.
+
 ## Configuration
 
 ```sh
@@ -178,7 +222,7 @@ filled in.
 | `commit_id` | `poc` | Appended to the VM name so repeat builds don't collide. |
 | `run_provisioning_script` | `false` | See "Provisioning" below. |
 
-## Running it
+## Running the ESXi Build
 
 ```sh
 cd templates
@@ -191,6 +235,72 @@ packer build .
 On success the VM is converted to a local template directly on the ESXi host
 (`convert_to_template = true`) — there's no Content Library involved, since
 that's a vCenter-only feature that doesn't exist on a standalone host.
+
+## Running the Local QEMU Build
+
+```sh
+cd templates/qemu
+packer init main.pkr.hcl
+packer fmt -check .
+packer validate .
+packer build .
+```
+
+On success the QEMU build writes a local `qcow2` image under
+`templates/qemu/output-qemu-ubuntu2604-<commit_id>/`. It uses the same Ubuntu
+server ISO and the same `http/ub_2604/user-data` autoinstall seed as the ESXi
+build, but it installs `qemu-guest-agent` and removes `open-vm-tools` after
+first SSH connection. The agent is not started during the Packer run because the
+temporary QEMU VM does not attach a guest-agent channel; platforms such as
+libvirt or Proxmox can start it when they boot the image with the proper channel
+configured.
+
+This path is useful for validating the Ubuntu autoinstall and provisioning flow
+without ESXi API licensing. It does not produce an ESXi template directly; import
+or conversion to another platform is a separate step.
+
+If you rerun the same QEMU build, remove the existing output directory or use a
+different `commit_id`; Packer refuses to build over an existing
+`output-qemu-ubuntu2604-<commit_id>/` directory. For validation without removing
+an existing artifact:
+
+```sh
+packer validate -var commit_id=validate .
+```
+
+## Monitoring the Local QEMU Build
+
+The QEMU template writes the guest serial console to:
+
+```text
+templates/qemu/serial.log
+```
+
+This is the most useful first place to watch installer progress because it shows
+Subiquity and curtin events such as storage partitioning, package installation,
+postinstall work, and reboot.
+
+```sh
+cd templates/qemu
+tail -f serial.log
+```
+
+Because these images target headless, SSH-only servers, the build exposes no
+graphical console for human use. `serial.log` plus SSH into the finished image
+is the intended workflow. The qemu builder does still open a temporary VNC
+endpoint on `127.0.0.1` during a build — but only so Packer can type the initial
+boot command; it is ephemeral, localhost-only, and torn down when the VM powers
+off. Ignore it.
+
+For Packer plugin or QEMU command-line debugging, enable Packer logs:
+
+```sh
+cd templates/qemu
+PACKER_LOG=1 PACKER_LOG_PATH=packer-qemu-debug.log packer build .
+```
+
+Use `packer-qemu-debug.log` for builder/plugin failures such as QEMU launch
+errors. Use `serial.log` for guest installer progress.
 
 ## Provisioning
 

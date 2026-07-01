@@ -1,0 +1,11 @@
+# Optional local QEMU overrides. Copy to variables.auto.pkrvars.hcl if needed.
+
+linux_username = "packer"
+linux_password = "packer"
+
+commit_id        = "poc"
+qemu_accelerator = "kvm"
+qemu_headless    = true
+qemu_memory      = 4096
+qemu_cpus        = 1
+qemu_disk_size   = "61440M"
