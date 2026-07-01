@@ -325,6 +325,7 @@ ssh -p 2222 packer@127.0.0.1
 | `Could not set up host forwarding rule 'tcp:...:2222-...'` | Port already in use by a leftover VM. The script auto-advances; for a manual boot pick another port (`2223`). Find stray VMs with `pgrep -af qemu-system`. |
 | Smoke test "timed out" waiting for SSH | Image may not boot, or is slow under TCG. Re-run with `KEEP=1` and read the serial log it points to; raise `BOOT_WAIT`. |
 | Build hangs right after boot | The autoinstall HTTP handoff failed — the VM couldn't reach Packer's web server. Watch `templates/qemu/serial.log`. |
+| Build wedges mid-install; `serial.log` shows `Oops`/`end trace` in `ovl_iterate_merged` / `rsync ... irqs disabled` | Intermittent kernel oops in the installer's overlay/tmpfs during image extract (a memory-pressure crash, not a config bug). Give the installer VM more RAM — the default `qemu_memory` is now 8192 for this reason; if you lowered it, raise it back. Then rebuild. |
 | `kvm-ok` says KVM cannot be used | Virtualization disabled in BIOS/UEFI, or you're already inside a VM without nested virt. Builds/tests still run under slow TCG emulation. |
 | `Permission denied` on `/dev/kvm` | Add yourself to the `kvm` group (`sudo usermod -aG kvm "$USER"`) and log out/in. |
 | SSH host-key warnings on repeat runs | Expected — each boot regenerates keys. The script already disables host-key checking; for manual `ssh` add `-o StrictHostKeyChecking=no`. |

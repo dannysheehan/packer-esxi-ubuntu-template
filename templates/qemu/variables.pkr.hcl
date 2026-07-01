@@ -29,9 +29,15 @@ variable "qemu_headless" {
 }
 
 variable "qemu_memory" {
-  type        = number
-  default     = 4096
-  description = "Memory in MB for the temporary QEMU installer VM."
+  type    = number
+  default = 8192
+  # Applies only to the throwaway installer VM (freed when the build ends); it
+  # is not baked into the qcow2. Bumped from 4096 to reduce an intermittent
+  # kernel oops in ovl_iterate_merged (overlayfs) during the Subiquity image
+  # extract - a memory-pressure crash in the live installer's overlay/tmpfs that
+  # wedges the install. At 4096 it hit roughly half of builds here; 8192 cleared
+  # it. Lower it if the build host is RAM-constrained, at the risk of the oops.
+  description = "Memory in MB for the temporary QEMU installer VM (not baked into the image). 8192 to avoid an intermittent installer overlayfs oops during image extract; safe to lower on RAM-constrained hosts."
 }
 
 variable "qemu_cpus" {
