@@ -37,7 +37,10 @@ source "vsphere-iso" "ub_2604" {
   iso_url      = "https://releases.ubuntu.com/26.04/ubuntu-26.04-live-server-amd64.iso"
 
   // Boot Info:
-  boot_wait = "5s"
+  // GRUB timing varies between ESXi hosts and ISO revisions; if the boot
+  // command is typed before the GRUB prompt is ready, raise this first. The
+  // QEMU source uses 10s for the same reason.
+  boot_wait = "10s"
   boot_command = [
     "c<wait>",
     "linux /casper/vmlinuz --- autoinstall ds=\"nocloud-net;seedfrom=http://{{.HTTPIP}}:{{.HTTPPort}}/\"",
@@ -49,10 +52,17 @@ source "vsphere-iso" "ub_2604" {
   ]
 
   // SSH Connection info
+  // These must match the static identity block in http/ub_2604/user-data, or
+  // the OS installs but Packer can't log in to provision it.
   communicator = "ssh"
   ssh_username = var.linux_username
   ssh_password = var.linux_password
   ssh_timeout  = "30m"
+
+  // Shut the guest down cleanly before conversion instead of relying on an
+  // implicit forced power-off.
+  shutdown_command = "echo '${var.linux_password}' | sudo -S shutdown -P now"
+  shutdown_timeout = "5m"
 
   // No vCenter, so no Content Library: leave the built VM as a local template on the host.
   convert_to_template = true
@@ -71,7 +81,8 @@ build {
 
   provisioner "shell" {
     environment_vars = [
-      "SSH_PASS=${var.linux_password}"
+      "SSH_PASS=${var.linux_password}",
+      "ENABLE_LEGACY_SSH_RSA=${var.enable_legacy_ssh_rsa}"
     ]
     inline = [
       "chmod +x /tmp/ubuntu_2604",
@@ -83,6 +94,25 @@ build {
     inline = [
       "echo POC build succeeded: $(hostname), $(lsb_release -ds)",
       "systemctl is-active --quiet open-vm-tools && echo open-vm-tools: active"
+    ]
+  }
+
+  // Template hygiene, always runs last. convert_to_template clones this VM, so
+  // strip per-machine identity and build residue - otherwise every clone boots
+  // with the same SSH host keys and machine-id. cloud-init (still installed)
+  // regenerates host keys and machine-id on first boot of each clone.
+  provisioner "shell" {
+    environment_vars = ["SSH_PASS=${var.linux_password}"]
+    inline = [
+      "echo \"$SSH_PASS\" | sudo -S -v",
+      "sudo cloud-init clean --logs || true",
+      "sudo rm -f /etc/ssh/ssh_host_*",
+      "sudo truncate -s 0 /etc/machine-id",
+      "sudo rm -f /var/lib/dbus/machine-id",
+      "sudo apt-get clean",
+      "sudo rm -rf /var/log/installer /tmp/ubuntu_2604",
+      "rm -f ~/.bash_history",
+      "sudo rm -f /root/.bash_history"
     ]
   }
 }

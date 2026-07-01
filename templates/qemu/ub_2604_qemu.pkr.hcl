@@ -64,4 +64,23 @@ build {
       "dpkg-query -W qemu-guest-agent"
     ]
   }
+
+  // Template hygiene, always runs last. The qcow2 is meant to be cloned, so
+  // strip per-machine identity and build residue - otherwise every clone boots
+  // with the same SSH host keys and machine-id. cloud-init (still installed)
+  // regenerates host keys and machine-id on first boot of each clone.
+  provisioner "shell" {
+    environment_vars = ["SSH_PASS=${var.linux_password}"]
+    inline = [
+      "echo \"$SSH_PASS\" | sudo -S -v",
+      "sudo cloud-init clean --logs || true",
+      "sudo rm -f /etc/ssh/ssh_host_*",
+      "sudo truncate -s 0 /etc/machine-id",
+      "sudo rm -f /var/lib/dbus/machine-id",
+      "sudo apt-get clean",
+      "sudo rm -rf /var/log/installer",
+      "rm -f ~/.bash_history",
+      "sudo rm -f /root/.bash_history"
+    ]
+  }
 }
