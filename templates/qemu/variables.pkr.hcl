@@ -45,3 +45,15 @@ variable "qemu_disk_size" {
   default     = "61440M"
   description = "Disk size for the output image. Keep this aligned with the CIS LVM layout in ../../http/ub_2604/user-data."
 }
+
+variable "run_provisioning_script" {
+  type        = bool
+  default     = false
+  description = "Staged but disabled by default. The shared ../../scripts/ubuntu_2604 hardening script (netplan/fstab CIS options/GRUB/sshd) is always uploaded to the VM; set this to true to actually execute it. It is platform-neutral (the NIC name is discovered, not hardcoded), so it works on QEMU as well as ESXi."
+}
+
+variable "enable_legacy_ssh_rsa" {
+  type        = bool
+  default     = false
+  description = "Opt-in to the insecure `PubkeyAcceptedKeyTypes +ssh-rsa` sshd workaround in ../../scripts/ubuntu_2604. Off by default; only enable for legacy automation clients that cannot do rsa-sha2/ed25519. Ignored unless run_provisioning_script is true."
+}

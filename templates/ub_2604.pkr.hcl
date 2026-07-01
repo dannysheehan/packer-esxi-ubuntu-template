@@ -97,14 +97,28 @@ build {
     ]
   }
 
+  // Staged for the cleanup step below: a oneshot unit that regenerates the SSH
+  // host keys on first boot. cloud-init is DISABLED on autoinstall-built images,
+  // so (unlike a cloud image) it will NOT regenerate the keys we strip below -
+  // this unit does, before sshd can start.
+  provisioner "file" {
+    source      = "../scripts/regenerate-ssh-host-keys.service"
+    destination = "/tmp/regenerate-ssh-host-keys.service"
+  }
+
   // Template hygiene, always runs last. convert_to_template clones this VM, so
   // strip per-machine identity and build residue - otherwise every clone boots
-  // with the same SSH host keys and machine-id. cloud-init (still installed)
-  // regenerates host keys and machine-id on first boot of each clone.
+  // with the same SSH host keys and machine-id. systemd regenerates machine-id
+  // from the emptied file on boot; the regen unit installed here handles the
+  // SSH host keys (cloud-init is disabled and can't).
   provisioner "shell" {
     environment_vars = ["SSH_PASS=${var.linux_password}"]
     inline = [
       "echo \"$SSH_PASS\" | sudo -S -v",
+      "sudo install -m 0644 /tmp/regenerate-ssh-host-keys.service /etc/systemd/system/regenerate-ssh-host-keys.service",
+      "sudo systemctl daemon-reload",
+      "sudo systemctl enable regenerate-ssh-host-keys.service",
+      "sudo rm -f /tmp/regenerate-ssh-host-keys.service",
       "sudo cloud-init clean --logs || true",
       "sudo rm -f /etc/ssh/ssh_host_*",
       "sudo truncate -s 0 /etc/machine-id",

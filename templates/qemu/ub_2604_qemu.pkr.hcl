@@ -65,20 +65,54 @@ build {
     ]
   }
 
+  // Same gating pattern as the ESXi build: always stage the shared hardening
+  // script, run it only when run_provisioning_script=true. The script is
+  // platform-neutral (discovers the NIC name rather than assuming ens192), so
+  // it applies the same CIS fstab/GRUB/sshd changes here as on ESXi.
+  provisioner "file" {
+    source      = "../../scripts/ubuntu_2604"
+    destination = "/tmp/ubuntu_2604"
+  }
+
+  provisioner "shell" {
+    environment_vars = [
+      "SSH_PASS=${var.linux_password}",
+      "ENABLE_LEGACY_SSH_RSA=${var.enable_legacy_ssh_rsa}"
+    ]
+    inline = [
+      "chmod +x /tmp/ubuntu_2604",
+      "if [ \"${var.run_provisioning_script}\" = \"true\" ]; then echo '=== Running ubuntu_2604 ==='; /tmp/ubuntu_2604; else echo 'ubuntu_2604 staged at /tmp/ubuntu_2604 but not run (run_provisioning_script=false)'; fi"
+    ]
+  }
+
+  // Staged for the cleanup step below: a oneshot unit that regenerates the SSH
+  // host keys on first boot. cloud-init is DISABLED on autoinstall-built images,
+  // so (unlike a cloud image) it will NOT regenerate the keys we strip below -
+  // this unit does, before sshd can start.
+  provisioner "file" {
+    source      = "../../scripts/regenerate-ssh-host-keys.service"
+    destination = "/tmp/regenerate-ssh-host-keys.service"
+  }
+
   // Template hygiene, always runs last. The qcow2 is meant to be cloned, so
   // strip per-machine identity and build residue - otherwise every clone boots
-  // with the same SSH host keys and machine-id. cloud-init (still installed)
-  // regenerates host keys and machine-id on first boot of each clone.
+  // with the same SSH host keys and machine-id. systemd regenerates machine-id
+  // from the emptied file on boot; the regen unit installed here handles the
+  // SSH host keys (cloud-init is disabled and can't).
   provisioner "shell" {
     environment_vars = ["SSH_PASS=${var.linux_password}"]
     inline = [
       "echo \"$SSH_PASS\" | sudo -S -v",
+      "sudo install -m 0644 /tmp/regenerate-ssh-host-keys.service /etc/systemd/system/regenerate-ssh-host-keys.service",
+      "sudo systemctl daemon-reload",
+      "sudo systemctl enable regenerate-ssh-host-keys.service",
+      "sudo rm -f /tmp/regenerate-ssh-host-keys.service",
       "sudo cloud-init clean --logs || true",
       "sudo rm -f /etc/ssh/ssh_host_*",
       "sudo truncate -s 0 /etc/machine-id",
       "sudo rm -f /var/lib/dbus/machine-id",
       "sudo apt-get clean",
-      "sudo rm -rf /var/log/installer",
+      "sudo rm -rf /var/log/installer /tmp/ubuntu_2604",
       "rm -f ~/.bash_history",
       "sudo rm -f /root/.bash_history"
     ]

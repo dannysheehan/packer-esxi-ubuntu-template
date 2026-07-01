@@ -76,18 +76,22 @@ overrides.
   temporary, localhost-only VNC endpoint during a build purely to type the
   `boot_command`; it is ephemeral and not a feature to build on. See
   `README.md`'s requirements/troubleshooting sections.
-- **`scripts/ubuntu_2604` is staged but not executed by default.** The build
-  always uploads it to `/tmp/ubuntu_2604` on the ESXi VM (via a `file`
+- **`scripts/ubuntu_2604` is staged but not executed by default.** Both the
+  ESXi and QEMU builds always upload it to `/tmp/ubuntu_2604` (via a `file`
   provisioner), then a `shell` provisioner conditionally runs it based on
   `var.run_provisioning_script` (default `false`). This two-phase design is
-  intentional: validate the bare ISO/ESXi/cloud-init pipeline works before
-  layering the hardening script on top, so a failure clearly belongs to one
-  phase or the other. When editing the build block, preserve this gating —
-  don't fold the script into the `scripts = [...]` list of a single
-  unconditional shell provisioner. The QEMU build does not run this
-  VMware-specific script; it installs `qemu-guest-agent` instead. Do not start
-  the agent during the Packer run unless a QEMU guest-agent channel is also
-  attached.
+  intentional: validate the bare ISO/cloud-init pipeline works before layering
+  the hardening script on top, so a failure clearly belongs to one phase or the
+  other. When editing either build block, preserve this gating — don't fold the
+  script into the `scripts = [...]` list of a single unconditional shell
+  provisioner, and keep the gated run *before* the final template-hygiene
+  cleanup provisioner. The script is platform-neutral (it discovers the primary
+  NIC from the default route rather than assuming the VMware `ens192` name, and
+  has no VMware-specific commands), so it applies the same CIS fstab/GRUB/sshd
+  changes on QEMU as on ESXi. The QEMU build separately installs
+  `qemu-guest-agent` and purges `open-vm-tools` in its own provisioner; do not
+  start the agent during the Packer run unless a QEMU guest-agent channel is
+  also attached.
 - **No fixed MAC address, no CI concurrency handling** — this is a
   single-operator local tool, not a shared pipeline. Don't add that kind of
   machinery back in without a reason.

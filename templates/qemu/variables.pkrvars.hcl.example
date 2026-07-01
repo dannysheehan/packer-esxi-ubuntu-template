@@ -9,3 +9,8 @@ qemu_headless    = true
 qemu_memory      = 4096
 qemu_cpus        = 1
 qemu_disk_size   = "61440M"
+
+# Run the shared ../../scripts/ubuntu_2604 hardening script (staged either way).
+run_provisioning_script = false
+# Opt-in to the insecure ssh-rsa workaround inside that script (default off).
+enable_legacy_ssh_rsa = false

@@ -15,7 +15,7 @@ to understand *why*, read on.
 Three things are easy to confuse when you're new. Here's what each one is:
 
 | Thing | What it is | Analogy |
-|-------|-----------|---------|
+| --- | --- | --- |
 | **QEMU** | A program that emulates a whole computer (CPU, disk, network) in software. | A "pretend PC" running as a process. |
 | **KVM** | A Linux kernel feature that lets QEMU run guest code directly on your real CPU instead of emulating it — much faster. | A turbo button for QEMU. |
 | **Packer** | An automation tool that *drives* QEMU to install an OS unattended and capture the result as a reusable disk image. | A robot that installs Ubuntu for you and hands you the disk. |
@@ -99,6 +99,18 @@ packer validate .            # sanity-check the config
 packer build .               # build the image (takes several minutes)
 ```
 
+By default the build proves the bare pipeline (ISO → autoinstall → SSH →
+guest-agent). To also apply the shared CIS hardening script
+([scripts/ubuntu_2604](scripts/ubuntu_2604) — fstab mount options, GRUB
+apparmor/audit params, sshd tweaks), flip the gate:
+
+```sh
+packer build -var run_provisioning_script=true .
+```
+
+The script is always uploaded either way; the variable only controls whether it
+runs. It's platform-neutral, so the same script serves the ESXi and QEMU builds.
+
 ### What happens during a build
 
 The trickiest part for newcomers is the **autoinstall handoff**: before Ubuntu
@@ -126,7 +138,7 @@ sequenceDiagram
 
 On success you get:
 
-```
+```text
 templates/qemu/output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2
 ```
 
@@ -158,7 +170,7 @@ finds the newest built image automatically:
 
 Example output:
 
-```
+```text
 ==> Image under test : .../output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2
 ==> Host SSH port    : 2222
 ==> Booting (headless, serial -> /tmp/tmp.XXXX/serial.log) ...
@@ -199,7 +211,7 @@ Two design choices worth understanding:
 ### What it checks
 
 | Check | Why it matters |
-|-------|----------------|
+| --- | --- |
 | Image boots to a login over SSH | Proves the disk is bootable standalone, not just inside Packer. |
 | `vg_local` volume group + all mountpoints (`/`, `/home`, `/var`, `/var/tmp`, `/var/log`, `/var/log/audit`, `/opt`) | Confirms the CIS-style LVM layout from `user-data` actually took. |
 | swap active | Swap volume mounted. |
@@ -252,7 +264,7 @@ ssh -p 2222 packer@127.0.0.1
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
-|---------|--------------------|
+| --- | --- |
 | `Could not set up host forwarding rule 'tcp:...:2222-...'` | Port already in use by a leftover VM. The script auto-advances; for a manual boot pick another port (`2223`). Find stray VMs with `pgrep -af qemu-system`. |
 | Smoke test "timed out" waiting for SSH | Image may not boot, or is slow under TCG. Re-run with `KEEP=1` and read the serial log it points to; raise `BOOT_WAIT`. |
 | Build hangs right after boot | The autoinstall HTTP handoff failed — the VM couldn't reach Packer's web server. Watch `templates/qemu/serial.log`. |

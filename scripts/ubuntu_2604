@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# Post-install hardening for the ESXi Ubuntu template. Staged by Packer and run
-# only when run_provisioning_script=true. Must stay shellcheck-clean.
+# Post-install hardening for the Ubuntu template. Staged by both the ESXi and
+# QEMU builds and run only when run_provisioning_script=true. Platform-neutral:
+# the primary NIC is discovered from the default route, and there are no
+# VMware-specific commands. Must stay shellcheck-clean.
 #
 # Runs as the unprivileged build user over SSH. SSH_PASS is injected by Packer.
 # ENABLE_LEGACY_SSH_RSA (optional, default false) opts into the insecure
@@ -19,24 +21,36 @@ ENABLE_LEGACY_SSH_RSA="${ENABLE_LEGACY_SSH_RSA:-false}"
 echo "${SSH_PASS}" | sudo -S -v
 
 ### Networking -------------------------------------------------------------
-# Replace cloud-init's generated netplan with a static networkd config.
-# Discover the primary interface from the default route instead of hardcoding a
-# name: it's ens192 on VMware vmxnet3 today, but that's an assumption that
-# breaks on other NIC models (e.g. virtio-net -> ens3).
-primary_iface="$(ip -o -4 route show default | awk '{print $5; exit}')"
-
+# Replace cloud-init's generated netplan with a static networkd config that
+# DHCPs whatever ethernet NIC is present. Match by name glob rather than
+# pinning one interface (ens192 on VMware vmxnet3, enp0sN on QEMU virtio, etc.)
+# so the template is portable across hypervisors and hardware - a pinned name
+# leaves a clone with no network the moment its NIC is named differently.
+# `optional: true` keeps a slow/absent NIC from blocking boot on wait-online.
 sudo rm -f /etc/netplan/50-cloud-init.yaml
-sudo tee /etc/netplan/01-networkd-all.yaml >/dev/null <<EOF
+sudo tee /etc/netplan/01-networkd-all.yaml >/dev/null <<'EOF'
 # This file describes the network interfaces available on your system
 # For more information, see netplan(5).
 network:
   version: 2
-  renderer: networkd
+  renderer: networkd        # hand networking to systemd-networkd (server default)
   ethernets:
-    ${primary_iface}:
+    # The key below is normally the NIC's real name, and netplan applies the
+    # settings to exactly that device. We instead use an arbitrary LABEL plus a
+    # `match:` block, so the config is not tied to any one interface name.
+    all-ethernet:
+      match:
+        # Select any interface whose name starts with "en" - enp0s3 (QEMU),
+        # ens192 (VMware), eno1 (bare metal), etc. Pinning a single literal
+        # name breaks the moment a clone's NIC is named differently, leaving it
+        # with no network; the glob keeps the template portable.
+        name: "en*"
       dhcp4: true
       dhcp6: true
+      optional: true          # don't block boot waiting for this NIC to be online
 EOF
+# netplan warns about world-readable configs; keep it root-only.
+sudo chmod 600 /etc/netplan/01-networkd-all.yaml
 # Drop stale DHCP DUID/lease state so a clone gets fresh leases.
 sudo rm -f /run/systemd/netif/leases/*
 
@@ -81,9 +95,23 @@ sudo swapoff /swap.img 2>/dev/null || true
 sudo rm -f /swap.img
 
 ### GRUB kernel parameters -------------------------------------------------
-# Enable AppArmor and the audit subsystem on the kernel command line.
-sudo sed -i "/GRUB_CMDLINE_LINUX_DEFAULT/s/=.*/=\" apparmor=1 security=apparmor audit=1 audit_backlog_limit=8192\"/" /etc/default/grub
-# Regenerate grub.cfg, or the edit above never reaches the running kernel.
+# Add AppArmor and audit params to the *existing* kernel command line rather
+# than overwriting it, so params inherited from the install (notably
+# console=ttyS0 for the serial console) survive. Idempotent: re-running won't
+# duplicate a param that's already present.
+add_grub_cmdline_params() {
+  local current param
+  current="$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"$/\1/p' /etc/default/grub | tail -n 1)"
+  for param in "$@"; do
+    case " ${current} " in
+      *" ${param} "*) ;;                                  # already present
+      *) current="${current:+${current} }${param}" ;;
+    esac
+  done
+  sudo sed -i "s#^GRUB_CMDLINE_LINUX_DEFAULT=.*#GRUB_CMDLINE_LINUX_DEFAULT=\"${current}\"#" /etc/default/grub
+}
+add_grub_cmdline_params apparmor=1 security=apparmor audit=1 audit_backlog_limit=8192
+# Regenerate grub.cfg, or the edits above never reach the running kernel.
 sudo update-grub
 
 ### Optional legacy ssh-rsa support ---------------------------------------
