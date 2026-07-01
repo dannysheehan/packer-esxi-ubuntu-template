@@ -1,0 +1,276 @@
+# QEMU & Packer — A Beginner's Guide to the Local Build
+
+This document is for people who are **new to Packer and QEMU/KVM**. It explains
+what the moving parts are, how they fit together, how to build the local Ubuntu
+image, and — importantly — how to **smoke-test the finished image by actually
+booting it**.
+
+If you just want the commands, jump to [Quick start](#quick-start). If you want
+to understand *why*, read on.
+
+---
+
+## The mental model
+
+Three things are easy to confuse when you're new. Here's what each one is:
+
+| Thing | What it is | Analogy |
+|-------|-----------|---------|
+| **QEMU** | A program that emulates a whole computer (CPU, disk, network) in software. | A "pretend PC" running as a process. |
+| **KVM** | A Linux kernel feature that lets QEMU run guest code directly on your real CPU instead of emulating it — much faster. | A turbo button for QEMU. |
+| **Packer** | An automation tool that *drives* QEMU to install an OS unattended and capture the result as a reusable disk image. | A robot that installs Ubuntu for you and hands you the disk. |
+
+The **output** of a Packer run is a `qcow2` file — a single-file virtual hard
+disk containing a fully installed Ubuntu. You can then boot that file in QEMU as
+many times as you like.
+
+```mermaid
+flowchart LR
+    ISO["Ubuntu ISO<br/>(installer)"] --> Packer
+    Packer["Packer<br/>(automation)"] -->|drives| QEMU["QEMU + KVM<br/>(temporary VM)"]
+    QEMU -->|installs onto| Disk["qcow2 disk image"]
+    Packer -->|final artifact| Artifact["ubuntu-2604-*.qcow2"]
+
+    subgraph host["Your workstation"]
+        Packer
+        QEMU
+        Disk
+        Artifact
+    end
+```
+
+> **Key idea:** Packer only runs *once*, to produce the image. After that, the
+> `qcow2` stands on its own — booting it later does **not** involve Packer.
+
+---
+
+## Prerequisites
+
+You need a Linux workstation with virtualization enabled in the BIOS/UEFI, and
+these packages (Ubuntu names):
+
+```sh
+sudo apt update
+sudo apt install \
+  qemu-system-x86 qemu-utils \
+  libvirt-daemon-system libvirt-clients bridge-utils cpu-checker \
+  sshpass
+```
+
+Check that KVM acceleration is available and that you can use it:
+
+```sh
+kvm-ok            # should say "KVM acceleration can be used"
+ls -l /dev/kvm    # should exist
+groups | tr ' ' '\n' | grep -qx kvm && echo "in kvm group" || \
+  sudo usermod -aG kvm,libvirt "$USER"   # then log out/in
+```
+
+Without `/dev/kvm` everything still works, just **much** slower (pure software
+emulation).
+
+---
+
+## The two phases
+
+Building and testing are two separate phases. Keeping them separate makes
+failures easy to localize: a build failure is Packer/installer; a smoke-test
+failure is the finished image.
+
+```mermaid
+flowchart TD
+    A["Phase 1: BUILD<br/>packer build"] --> B["ubuntu-2604-poc.qcow2"]
+    B --> C["Phase 2: SMOKE TEST<br/>scripts/smoke-test-qcow2"]
+    C --> D{"All checks<br/>pass?"}
+    D -->|yes| E["Image is good ✅"]
+    D -->|no| F["Investigate ❌<br/>(read serial log)"]
+```
+
+---
+
+## Phase 1 — Build the image
+
+The local QEMU build lives in [templates/qemu/](templates/qemu/).
+
+```sh
+cd templates/qemu
+packer init main.pkr.hcl     # download the qemu plugin (first time only)
+packer validate .            # sanity-check the config
+packer build .               # build the image (takes several minutes)
+```
+
+### What happens during a build
+
+The trickiest part for newcomers is the **autoinstall handoff**: before Ubuntu
+is even installed, the booting VM downloads its answer file (`user-data`) from a
+tiny web server that Packer starts on your machine.
+
+```mermaid
+sequenceDiagram
+    participant P as Packer
+    participant Q as QEMU VM
+    participant H as Packer HTTP server
+    participant S as SSH
+
+    P->>Q: Boot Ubuntu installer ISO
+    P->>Q: Type boot command over VNC (internal)
+    Q->>H: Fetch user-data (autoinstall answers)
+    H-->>Q: cloud-init config (disk layout, user, etc.)
+    Q->>Q: Unattended install onto virtual disk
+    Q->>Q: Reboot into installed system
+    P->>S: Connect over SSH (packer/packer)
+    P->>Q: Run provisioners (install qemu-guest-agent, cleanup)
+    P->>Q: Shut down cleanly
+    Note over P: Save disk as ubuntu-2604-poc.qcow2
+```
+
+On success you get:
+
+```
+templates/qemu/output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2
+```
+
+To watch progress in another terminal, tail the guest serial console:
+
+```sh
+tail -f templates/qemu/serial.log
+```
+
+> These images target headless, SSH-only servers, so there is **no graphical
+> console** to watch — `serial.log` plus SSH is the intended workflow.
+
+---
+
+## Phase 2 — Smoke-test the produced qcow2
+
+"Smoke test" = boot the finished image for real and confirm the basics work.
+This catches problems that a successful *build* can hide (e.g. the disk won't
+boot on its own, a service is missing, the partition layout is wrong).
+
+### The recommended way: the script
+
+Use [scripts/smoke-test-qcow2](scripts/smoke-test-qcow2). With no arguments it
+finds the newest built image automatically:
+
+```sh
+./scripts/smoke-test-qcow2
+```
+
+Example output:
+
+```
+==> Image under test : .../output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2
+==> Host SSH port    : 2222
+==> Booting (headless, serial -> /tmp/tmp.XXXX/serial.log) ...
+==> Waiting for SSH on 127.0.0.1:2222 (up to 180s) ... up.
+==> Running in-guest health checks:
+  guest: Ubuntu 26.04 LTS  host poc-ubuntu2604
+  [PASS] LVM volume group vg_local present
+  [PASS] mount present: /var/log/audit
+  ...
+  [PASS] qemu-guest-agent installed
+  [PASS] open-vm-tools absent
+==> SMOKE TEST PASSED
+```
+
+### What the script does (and why it's safe)
+
+```mermaid
+flowchart TD
+    A["Find newest qcow2"] --> B["Create COW overlay<br/>(backing file = artifact)"]
+    B --> C["Boot overlay headless<br/>QEMU + KVM, port-forward :22"]
+    C --> D["Wait for SSH"]
+    D --> E["Run in-guest checks<br/>over SSH (no sudo)"]
+    E --> F["sudo poweroff"]
+    F --> G["Delete overlay + temp files"]
+    G --> H{"Any check<br/>failed?"}
+    H -->|no| I["exit 0 ✅"]
+    H -->|yes| J["print serial log<br/>exit 1 ❌"]
+```
+
+Two design choices worth understanding:
+
+- **Copy-on-write overlay.** The script never boots the real artifact. It runs
+  `qemu-img create -b <artifact>` to make a throwaway overlay and boots *that*,
+  so the original `qcow2` stays byte-for-byte unchanged no matter what happens.
+- **Auto free port.** If port `2222` is busy (e.g. a leftover VM), the script
+  automatically advances to the next free port instead of failing.
+
+### What it checks
+
+| Check | Why it matters |
+|-------|----------------|
+| Image boots to a login over SSH | Proves the disk is bootable standalone, not just inside Packer. |
+| `vg_local` volume group + all mountpoints (`/`, `/home`, `/var`, `/var/tmp`, `/var/log`, `/var/log/audit`, `/opt`) | Confirms the CIS-style LVM layout from `user-data` actually took. |
+| swap active | Swap volume mounted. |
+| `qemu-guest-agent` installed, `open-vm-tools` absent | Confirms the QEMU provisioner ran (and didn't leave VMware tooling behind). |
+| `machine-id` non-empty, SSH host keys present | Confirms first-boot regeneration works, so clones aren't identical. |
+
+### Useful options
+
+```sh
+# Test a specific image
+./scripts/smoke-test-qcow2 templates/qemu/output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2
+
+# Keep the overlay + serial log for debugging instead of cleaning up
+KEEP=1 ./scripts/smoke-test-qcow2
+
+# Give a slow (TCG, no KVM) machine more time, more resources
+BOOT_WAIT=360 MEM_MB=4096 CPUS=4 ./scripts/smoke-test-qcow2
+```
+
+---
+
+## Poking around by hand
+
+Sometimes you just want a shell in the image to explore. Boot an overlay
+manually and forward SSH:
+
+```sh
+# 1. Make a throwaway overlay so you don't dirty the artifact
+qemu-img create -f qcow2 -F qcow2 \
+  -b "$(readlink -f templates/qemu/output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2)" \
+  /tmp/scratch.qcow2
+
+# 2. Boot it, forwarding host port 2222 -> guest 22
+qemu-system-x86_64 -enable-kvm -machine q35 -cpu host \
+  -m 2048 -smp 2 \
+  -drive file=/tmp/scratch.qcow2,if=virtio,format=qcow2 \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -device virtio-net,netdev=n0 \
+  -nographic
+
+# 3. From another terminal (throwaway POC creds: packer / packer)
+ssh -p 2222 packer@127.0.0.1
+```
+
+`-nographic` wires the guest's serial console to your terminal; press
+`Ctrl-a x` to quit QEMU. Delete `/tmp/scratch.qcow2` when done.
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---------|--------------------|
+| `Could not set up host forwarding rule 'tcp:...:2222-...'` | Port already in use by a leftover VM. The script auto-advances; for a manual boot pick another port (`2223`). Find stray VMs with `pgrep -af qemu-system`. |
+| Smoke test "timed out" waiting for SSH | Image may not boot, or is slow under TCG. Re-run with `KEEP=1` and read the serial log it points to; raise `BOOT_WAIT`. |
+| Build hangs right after boot | The autoinstall HTTP handoff failed — the VM couldn't reach Packer's web server. Watch `templates/qemu/serial.log`. |
+| `kvm-ok` says KVM cannot be used | Virtualization disabled in BIOS/UEFI, or you're already inside a VM without nested virt. Builds/tests still run under slow TCG emulation. |
+| `Permission denied` on `/dev/kvm` | Add yourself to the `kvm` group (`sudo usermod -aG kvm "$USER"`) and log out/in. |
+| SSH host-key warnings on repeat runs | Expected — each boot regenerates keys. The script already disables host-key checking; for manual `ssh` add `-o StrictHostKeyChecking=no`. |
+
+---
+
+## Quick start
+
+```sh
+# Build
+cd templates/qemu && packer init main.pkr.hcl && packer build . && cd ../..
+
+# Test
+./scripts/smoke-test-qcow2
+```
+
+See [README.md](README.md) for the full ESXi and QEMU reference, and
+[CLAUDE.md](CLAUDE.md) for the architecture notes.

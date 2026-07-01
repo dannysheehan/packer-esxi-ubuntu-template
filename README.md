@@ -12,6 +12,10 @@ build pipeline against a home-lab ESXi host before running it anywhere that
 matters. The QEMU build exists as a local fallback and validation path when ESXi
 licensing blocks API write operations.
 
+> **New to Packer or QEMU/KVM?** Start with [QEMU.md](QEMU.md) — a beginner's
+> guide with diagrams that walks through the local build and how to smoke-test
+> the produced image by booting it.
+
 ## Why `vsphere-iso`, not `vmware-iso`
 
 The obvious-looking option for "no vCenter, just an ESXi box" is the
@@ -258,6 +262,21 @@ configured.
 This path is useful for validating the Ubuntu autoinstall and provisioning flow
 without ESXi API licensing. It does not produce an ESXi template directly; import
 or conversion to another platform is a separate step.
+
+### Smoke-testing the produced image
+
+A successful build proves the pipeline works, but not that the resulting disk
+boots and behaves on its own. `scripts/smoke-test-qcow2` boots the finished
+image under QEMU/KVM (on a throwaway copy-on-write overlay, so the artifact is
+never modified), waits for SSH, runs health checks — LVM layout, mountpoints,
+swap, `qemu-guest-agent` present, `open-vm-tools` absent, regenerated
+machine-id/host keys — then powers it off:
+
+```sh
+./scripts/smoke-test-qcow2            # newest built image, auto-selected
+```
+
+See [QEMU.md](QEMU.md) for a full walkthrough with diagrams.
 
 If you rerun the same QEMU build, remove the existing output directory or use a
 different `commit_id`; Packer refuses to build over an existing

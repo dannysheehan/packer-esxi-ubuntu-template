@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+#
+# Smoke-test a Packer-built Ubuntu qcow2 by actually booting it under QEMU/KVM
+# and running a handful of health checks over SSH, then powering it off.
+#
+# This is a black-box test of the *finished artifact* - it does not run Packer.
+# It never touches the original image: it boots a throwaway qcow2 overlay whose
+# backing file is the artifact, so the artifact stays byte-for-byte unchanged.
+#
+# Usage:
+#   scripts/smoke-test-qcow2 [path/to/image.qcow2]
+#
+# With no argument it picks the newest qcow2 under templates/qemu/output-*/.
+#
+# Environment overrides (all optional):
+#   SSH_PORT   host port forwarded to the guest's :22   (default 2222)
+#   SSH_USER   guest login user                         (default packer)
+#   SSH_PASS   guest login password                     (default packer)
+#   MEM_MB     guest RAM in MB                           (default 2048)
+#   CPUS       guest vCPUs                               (default 2)
+#   BOOT_WAIT  seconds to wait for SSH to come up        (default 180)
+#   KEEP=1     keep the overlay and serial log on exit (for debugging)
+
+set -euo pipefail
+
+### Resolve inputs ----------------------------------------------------------
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+
+IMAGE="${1:-}"
+if [ -z "${IMAGE}" ]; then
+  # Newest qcow2 under any local QEMU output directory.
+  IMAGE="$(find "${repo_root}/templates/qemu" -path '*/output-*/*.qcow2' -printf '%T@ %p\n' 2>/dev/null \
+    | sort -nr | awk 'NR==1{print $2}')"
+fi
+if [ -z "${IMAGE}" ] || [ ! -f "${IMAGE}" ]; then
+  echo "ERROR: no qcow2 image found. Pass one explicitly:" >&2
+  echo "  $0 templates/qemu/output-qemu-ubuntu2604-poc/ubuntu-2604-poc.qcow2" >&2
+  exit 2
+fi
+
+SSH_PORT="${SSH_PORT:-2222}"
+# Auto-advance off a busy port so a leftover VM (or another smoke test) doesn't
+# make QEMU fail with "Could not set up host forwarding rule".
+port_in_use() { ss -tln 2>/dev/null | grep -q ":${1} "; }
+tries=0
+while port_in_use "${SSH_PORT}"; do
+  SSH_PORT=$((SSH_PORT + 1))
+  tries=$((tries + 1))
+  if [ "${tries}" -ge 20 ]; then
+    echo "ERROR: could not find a free host port near ${SSH_PORT}." >&2
+    exit 2
+  fi
+done
+
+SSH_USER="${SSH_USER:-packer}"
+SSH_PASS="${SSH_PASS:-packer}"
+MEM_MB="${MEM_MB:-2048}"
+CPUS="${CPUS:-2}"
+BOOT_WAIT="${BOOT_WAIT:-180}"
+
+workdir="$(mktemp -d)"
+overlay="${workdir}/smoke-overlay.qcow2"
+serial_log="${workdir}/serial.log"
+pidfile="${workdir}/qemu.pid"
+
+# SSH options: this is a throwaway local VM with regenerated host keys, so we
+# deliberately don't verify or record them.
+ssh_opts=(
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o ConnectTimeout=5
+  -o LogLevel=ERROR
+  -p "${SSH_PORT}"
+)
+sshpass_ssh() { sshpass -p "${SSH_PASS}" ssh "${ssh_opts[@]}" "${SSH_USER}@127.0.0.1" "$@"; }
+
+### Cleanup on any exit -----------------------------------------------------
+# shellcheck disable=SC2317  # body is reached via the EXIT trap below
+cleanup() {
+  if [ -f "${pidfile}" ]; then
+    local pid; pid="$(cat "${pidfile}" 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      sleep 1
+      kill -9 "${pid}" 2>/dev/null || true
+    fi
+  fi
+  if [ "${KEEP:-0}" = "1" ]; then
+    echo "KEEP=1 set - leaving artifacts in ${workdir}"
+  else
+    rm -rf "${workdir}"
+  fi
+}
+trap cleanup EXIT
+
+### KVM acceleration if available ------------------------------------------
+accel=(-machine q35 -cpu max)
+if [ -w /dev/kvm ]; then
+  accel=(-enable-kvm -machine q35 -cpu host)
+else
+  echo "NOTE: /dev/kvm not writable - falling back to slow TCG emulation." >&2
+fi
+
+echo "==> Image under test : ${IMAGE}"
+echo "==> Overlay (scratch): ${overlay}"
+echo "==> Host SSH port    : ${SSH_PORT}"
+
+# Copy-on-write overlay so we never mutate the real artifact.
+qemu-img create -f qcow2 -F qcow2 -b "$(readlink -f "${IMAGE}")" "${overlay}" >/dev/null
+
+### Boot --------------------------------------------------------------------
+echo "==> Booting (headless, serial -> ${serial_log}) ..."
+qemu-system-x86_64 \
+  "${accel[@]}" \
+  -m "${MEM_MB}" -smp "${CPUS}" \
+  -drive file="${overlay}",if=virtio,format=qcow2 \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+  -device virtio-net,netdev=n0 \
+  -display none \
+  -serial file:"${serial_log}" \
+  -pidfile "${pidfile}" \
+  -daemonize
+
+### Wait for SSH ------------------------------------------------------------
+echo -n "==> Waiting for SSH on 127.0.0.1:${SSH_PORT} (up to ${BOOT_WAIT}s) "
+deadline=$(( $(date +%s) + BOOT_WAIT ))
+until sshpass_ssh true 2>/dev/null; do
+  if [ "$(date +%s)" -ge "${deadline}" ]; then
+    echo " timed out."
+    echo "--- last 40 lines of serial log ---" >&2
+    tail -n 40 "${serial_log}" >&2 || true
+    exit 1
+  fi
+  printf '.'
+  sleep 3
+done
+echo " up."
+
+### Health checks -----------------------------------------------------------
+# The checks run inside the guest as an unprivileged user (no sudo needed) and
+# print [PASS]/[FAIL] per item, exiting non-zero if any failed.
+check_script="${workdir}/checks.sh"
+cat >"${check_script}" <<'CHECKS'
+set -u
+fail=0
+# report <description> <exit-status>: turn a command's exit code into PASS/FAIL.
+report() { if [ "$2" -eq 0 ]; then echo "  [PASS] $1"; else echo "  [FAIL] $1"; fail=1; fi; }
+# is a package fully installed (not just known-to-dpkg / config-files state)?
+pkg_installed() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
+
+echo "  guest: $(. /etc/os-release; echo "$PRETTY_NAME")  host $(hostname)"
+
+# CIS LVM layout produced by the autoinstall storage config.
+ls /dev/mapper/ | grep -q '^vg_local-'; report "LVM volume group vg_local present" $?
+for mp in / /home /var /var/tmp /var/log /var/log/audit /opt; do
+  findmnt -rno TARGET "$mp" >/dev/null 2>&1; report "mount present: $mp" $?
+done
+[ "$(grep -c . /proc/swaps)" -gt 1 ]; report "swap is active" $?
+
+# Guest agent installed, VMware tools removed (QEMU build provisioner).
+pkg_installed qemu-guest-agent; report "qemu-guest-agent installed" $?
+if pkg_installed open-vm-tools; then report "open-vm-tools absent" 1; else report "open-vm-tools absent" 0; fi
+
+# Template hygiene: identity artifacts regenerated on first boot.
+[ -s /etc/machine-id ]; report "machine-id regenerated (non-empty)" $?
+ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; report "ssh host keys regenerated" $?
+
+exit "$fail"
+CHECKS
+
+echo "==> Running in-guest health checks:"
+rc=0
+sshpass -p "${SSH_PASS}" ssh "${ssh_opts[@]}" "${SSH_USER}@127.0.0.1" 'bash -s' <"${check_script}" || rc=$?
+
+### Power off cleanly -------------------------------------------------------
+echo "==> Powering off the guest ..."
+sshpass_ssh "echo '${SSH_PASS}' | sudo -S poweroff" >/dev/null 2>&1 || true
+# Give it a few seconds to halt on its own before cleanup() force-kills it.
+for _ in $(seq 1 10); do
+  if [ -f "${pidfile}" ] && kill -0 "$(cat "${pidfile}")" 2>/dev/null; then
+    sleep 1
+  else
+    break
+  fi
+done
+
+### Verdict -----------------------------------------------------------------
+if [ "${rc}" -eq 0 ]; then
+  echo "==> SMOKE TEST PASSED"
+else
+  echo "==> SMOKE TEST FAILED (one or more checks failed; serial log tail below)"
+  tail -n 20 "${serial_log}" 2>/dev/null || true
+fi
+exit "${rc}"
