@@ -20,16 +20,63 @@ instead of at vCenter. The plugin documents this explicitly as ["Standalone
 ESX Hosts"](https://github.com/vmware/packer-plugin-vsphere/blob/main/docs/builders/vsphere-iso.mdx#standalone-esx-hosts):
 set `host`, don't set `cluster`. See `templates/ub_2604.pkr.hcl`.
 
-A standalone/free-licensed ESXi host still exposes the vSphere API on port 443
-for basic VM lifecycle operations (create, power on, snapshot, template) — the
-license only gates cluster-level features (DRS/HA/vMotion), not the API
-itself.
+A standalone ESXi host still exposes the vSphere API on port 443, but the
+license assigned to the host still matters. A free/restricted ESXi license can
+allow login while blocking write operations Packer needs, such as datastore ISO
+upload and VM creation. Use evaluation mode with time remaining, or a paid
+vSphere license that permits API write operations.
+
+### vSphere plugin version pin
+
+This template pins `packer-plugin-vsphere` to `2.1.2` in
+`templates/main.pkr.hcl`. Newer plugin versions may look attractive, but
+`2.2.0` performs a mandatory REST API session login during initial connection.
+On at least some standalone ESXi hosts, the SOAP `/sdk` endpoint accepts login
+and is sufficient for the VM lifecycle operations used here, while
+`/rest/com/vmware/cis/session` returns `400 Bad Request`. The visible Packer
+failure is:
+
+```text
+failed to login to REST API: 400 Bad Request:
+```
+
+That error happens before ISO download, VM creation, or Ubuntu autoinstall. It
+does **not** mean you need to pre-download an Ubuntu repository or ISO.
+Packer downloads the configured public ISO URL into its local `packer_cache/`
+when the build reaches the ISO phase.
 
 ### If the vSphere API is blocked in your environment
 
 If your host has the API firewalled or otherwise unreachable, the documented
 fallback is Packer's official `qemu` builder against KVM/QEMU instead. Not
 included here.
+
+### ESXi licensing notes
+
+If Packer fails while uploading the ISO with:
+
+```text
+ServerFaultCode: Current license or ESXi version prohibits execution of the requested operation.
+```
+
+the host is reachable and authenticated, but its current ESXi license does not
+permit the write operation Packer requested. This is commonly seen with free or
+otherwise restricted ESXi licensing.
+
+In the standalone ESXi Host Client, check **Manage → Licensing**. If evaluation
+time remains, you can usually return to evaluation mode by removing the assigned
+license:
+
+1. Open `https://<esxi-host>/ui`.
+2. Log in as `root`.
+3. Go to **Manage → Licensing**.
+4. Click **Remove license** and confirm.
+5. Verify the host now shows **Evaluation Mode**.
+
+Evaluation mode is normally limited to the original ESXi evaluation period. If
+that period has expired, removing a free license will not create a fresh
+evaluation window; use a valid paid/evaluation license or a different build
+path.
 
 ## Repository layout
 
@@ -69,7 +116,10 @@ scripts/
    60GB, thin-provisioned, plus the CIS LVM layout needs ~37GB of that
    allocated before root gets a share — see "Debugging" if a build fails
    partway through partitioning).
-8. **Self-signed certificate**: ESXi's default cert isn't CA-signed. The
+8. **License**: evaluation mode with time remaining, or a paid/evaluation
+   vSphere license that permits API write operations. Free/restricted ESXi
+   licensing can allow login but block datastore upload or VM creation.
+9. **Self-signed certificate**: ESXi's default cert isn't CA-signed. The
    template already sets `insecure_connection = true` to tolerate this — no
    action needed.
 
@@ -98,6 +148,9 @@ scripts/
 5. **Internet access** — to download the Ubuntu ISO from
    `releases.ubuntu.com`, and for `packer init` to fetch the `vsphere`
    plugin.
+6. **Use the pinned vSphere plugin** — run `packer init -upgrade main.pkr.hcl`
+   from `templates/` after cloning or after changing plugin constraints, so
+   Packer installs the pinned `packer-plugin-vsphere` version.
 
 ## Configuration
 
@@ -188,6 +241,8 @@ the bug.
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `401 Unauthorized` / `ServerFaultCode: Login failure` | Wrong `esxi_username`/`esxi_password`, or the account lacks privileges | Re-check credentials; confirm the same login works at `https://<esxi-host>/ui` |
+| `failed to login to REST API: 400 Bad Request:` within a few milliseconds | `packer-plugin-vsphere` is likely newer than the pinned `2.1.2` and is trying to create a REST session against a standalone ESXi host that only accepts the SOAP path Packer needs here | From `templates/`, run `packer init -upgrade main.pkr.hcl`, then confirm `packer plugins installed` lists `github.com/vmware/vsphere` `v2.1.2`. This is not an Ubuntu ISO or repo download problem |
+| `ServerFaultCode: Current license or ESXi version prohibits execution of the requested operation` during ISO upload or VM creation | ESXi accepted login but the current host license blocks the API write operation Packer needs | Check **Manage → Licensing** in the ESXi Host Client. If evaluation time remains, remove the assigned free/restricted license to return to evaluation mode. Otherwise assign a valid paid/evaluation license or use a non-vSphere build path such as `qemu` |
 | `context deadline exceeded` / connection refused to the host on 443 | Network path blocked (firewall, VPN, wrong subnet) | `curl -k https://<esxi-host>/` from the Packer host; fix routing/firewall |
 | Auth fails despite correct credentials | Lockdown Mode enabled | *Manage → Security & users → Lockdown Mode* → disable |
 | `datastore '<name>' not found` | Name typo or case mismatch | Check the exact name in the ESXi UI *Storage* tab |

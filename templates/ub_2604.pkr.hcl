@@ -8,8 +8,10 @@ source "vsphere-iso" "ub_2604" {
 
   // Standalone ESX Host placement: set `host`, omit `cluster`.
   // https://github.com/vmware/packer-plugin-vsphere/blob/main/docs/builders/vsphere-iso.mdx#standalone-esx-hosts
-  host      = var.esxi_host
-  datastore = var.esxi_datastore
+  host                           = var.esxi_host
+  datastore                      = var.esxi_datastore
+  set_host_for_datastore_uploads = true
+  remote_cache_overwrite         = true
 
   // VM Info:
   vm_name       = "poc-ubuntu2604-${var.commit_id}"
