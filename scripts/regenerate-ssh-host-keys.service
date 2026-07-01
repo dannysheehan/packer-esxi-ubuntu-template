@@ -1,0 +1,26 @@
+[Unit]
+Description=Regenerate missing SSH host keys (after template cleanup)
+# The template build deletes the SSH host keys so every clone gets unique ones.
+# On a cloud image cloud-init would regenerate them on first boot, but cloud-init
+# is DISABLED on these autoinstall-built images, so nothing else does it. This
+# oneshot runs ssh-keygen -A before sshd starts. ConditionPathExists makes it a
+# no-op on every later boot (keys already present), and ssh-keygen -A only creates
+# key types that are missing, so it is safe to leave enabled permanently.
+#
+# Order before ssh.service ONLY - deliberately not ssh.socket. A normal service
+# gets an implicit After=basic.target, and basic.target is ordered after
+# sockets.target (where ssh.socket lives), so a Before=ssh.socket here forms an
+# ordering cycle that systemd breaks by deleting THIS unit's job - and then it
+# never runs and the keys are never regenerated. WantedBy=multi-user.target
+# (rather than sockets.target) also makes this work whether the OS uses
+# socket-activated ssh or the traditional ssh.service.
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

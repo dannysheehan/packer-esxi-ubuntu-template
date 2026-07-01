@@ -1,35 +1,128 @@
 #!/usr/bin/env bash
+#
+# Post-install hardening for the Ubuntu template. Staged by both the ESXi and
+# QEMU builds and run only when run_provisioning_script=true. Platform-neutral:
+# the primary NIC is discovered from the default route, and there are no
+# VMware-specific commands. Must stay shellcheck-clean.
+#
+# Runs as the unprivileged build user over SSH. SSH_PASS is injected by Packer.
+# ENABLE_LEGACY_SSH_RSA (optional, default false) opts into the insecure
+# ssh-rsa workaround at the end.
 
-# Remove old netplan setting
-echo "${SSH_PASS}" | sudo -S sh -c 'rm /etc/netplan/50-cloud-init.yaml'
-# Generate netplan setting
-echo "${SSH_PASS}" | sudo -S sh -c 'printf "# This file describes the network interfaces available on your system\n# For more information, see netplan(5).\nnetwork:\n  version: 2\n  renderer: networkd\n  ethernets:\n    ens192:\n      dhcp4: true\n      dhcp6: true\n" > /etc/netplan/01-networkd-all.yaml'
-# Remove existing networkd DUID/leases information
-echo "${SSH_PASS}" | sudo -S sh -c 'rm /run/systemd/netif/leases/*'
+# Fail fast: a half-applied hardening pass should abort the build, not silently
+# produce a template that looks configured but isn't.
+set -euo pipefail
 
-# Update fstab with the two tmpfs partitions to meet CIS requirements
-echo "${SSH_PASS}" | sudo -S sh -c 'echo "tmpfs /dev/shm  tmpfs nodev,nosuid,noexec 0 0" >> /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'echo "tmpfs /tmp  tmpfs nodev,nosuid,noexec 0 0" >> /etc/fstab'
-# Updating /home and /var/tmp mounts to meet CIS requirements - Needed until bug in Curtin install is resolved for mounts
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/home/s/defaults/defaults,nodev,nosuid/" /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/tmp/s/defaults/defaults,nodev,nosuid,noexec/" /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/log/s/defaults/nodev,nosuid,noexec/" /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var\/log\/audit/s/defaults/nodev,nosuid,noexec/" /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/\/var/s/defaults/nodev,nosuid/" /etc/fstab'
+: "${SSH_PASS:?SSH_PASS must be provided by the Packer shell provisioner}"
+ENABLE_LEGACY_SSH_RSA="${ENABLE_LEGACY_SSH_RSA:-false}"
 
-# Remove cloud-init automatically create swap image entry and file
-echo "${SSH_PASS}" | sudo -S sh -c 'sed -i "/^\/swap.img/d" /etc/fstab'
-echo "${SSH_PASS}" | sudo -S sh -c 'swapoff /swap.img'
-echo "${SSH_PASS}" | sudo -S sh -c 'rm /swap.img'
+# Prime sudo's credential cache once so the rest of the script can call plain
+# `sudo` instead of piping the password into every single command.
+echo "${SSH_PASS}" | sudo -S -v
 
-# Set GRUB boot parameters correctly
-echo "${SSH_PASS}" | sudo -S sh -c "sed -i /GRUB_CMDLINE_LINUX_DEFAULT/s/=.*/'=\" apparmor=1 security=apparmor audit=1 audit_backlog_limit=8192\"'/ /etc/default/grub"
+### Networking -------------------------------------------------------------
+# Replace cloud-init's generated netplan with a static networkd config that
+# DHCPs whatever ethernet NIC is present. Match by name glob rather than
+# pinning one interface (ens192 on VMware vmxnet3, enp0sN on QEMU virtio, etc.)
+# so the template is portable across hypervisors and hardware - a pinned name
+# leaves a clone with no network the moment its NIC is named differently.
+# `optional: true` keeps a slow/absent NIC from blocking boot on wait-online.
+sudo rm -f /etc/netplan/50-cloud-init.yaml
+sudo tee /etc/netplan/01-networkd-all.yaml >/dev/null <<'EOF'
+# This file describes the network interfaces available on your system
+# For more information, see netplan(5).
+network:
+  version: 2
+  renderer: networkd        # hand networking to systemd-networkd (server default)
+  ethernets:
+    # The key below is normally the NIC's real name, and netplan applies the
+    # settings to exactly that device. We instead use an arbitrary LABEL plus a
+    # `match:` block, so the config is not tied to any one interface name.
+    all-ethernet:
+      match:
+        # Select any interface whose name starts with "en" - enp0s3 (QEMU),
+        # ens192 (VMware), eno1 (bare metal), etc. Pinning a single literal
+        # name breaks the moment a clone's NIC is named differently, leaving it
+        # with no network; the glob keeps the template portable.
+        name: "en*"
+      dhcp4: true
+      dhcp6: true
+      optional: true          # don't block boot waiting for this NIC to be online
+EOF
+# netplan warns about world-readable configs; keep it root-only.
+sudo chmod 600 /etc/netplan/01-networkd-all.yaml
+# Drop stale DHCP DUID/lease state so a clone gets fresh leases.
+sudo rm -f /run/systemd/netif/leases/*
 
-# Setting sshd config to enable the old ssh-rsa SHA-1 algorithm. This is
-# insecure, but is needed for compatibility with some legacy automation
-# clients that only support ssh-rsa host/pubkey auth. Remove this once
-# those clients are updated.
-echo "${SSH_PASS}" | sudo -S sh -c "echo 'PubkeyAcceptedKeyTypes +ssh-rsa' >> /etc/ssh/sshd_config"
+### fstab CIS mount options ------------------------------------------------
+# Set the options field (column 4) for an exact mountpoint (column 2). Matching
+# the whole mount field rather than a loose substring avoids the bug where a
+# bare `/var` match also rewrote /var/tmp, /var/log, etc.; assigning a fixed
+# value (instead of appending) also keeps re-runs idempotent.
+set_fstab_opts() {
+  local mountpoint="$1" opts="$2" tmp
+  tmp="$(mktemp)"
+  awk -v mp="$mountpoint" -v opts="$opts" '
+    $0 !~ /^[[:space:]]*#/ && $2 == mp { $4 = opts }
+    { print }
+  ' /etc/fstab >"$tmp"
+  sudo cp "$tmp" /etc/fstab
+  rm -f "$tmp"
+}
 
-# Small delay to ensure all cloud-init config is complete in the background before Packer removes this script and shuts server down
+# Append a mount line only if no active entry for that mountpoint exists yet,
+# so re-running doesn't stack duplicate tmpfs entries.
+add_fstab_mount() {
+  local line="$1" mountpoint="$2"
+  if ! awk -v mp="$mountpoint" '$1 !~ /^#/ && $2 == mp {found=1} END {exit !found}' /etc/fstab; then
+    printf '%s\n' "$line" | sudo tee -a /etc/fstab >/dev/null
+  fi
+}
+
+add_fstab_mount 'tmpfs /dev/shm tmpfs nodev,nosuid,noexec 0 0' /dev/shm
+add_fstab_mount 'tmpfs /tmp tmpfs nodev,nosuid,noexec 0 0' /tmp
+
+# Harden the curtin-created mounts that ship with plain "defaults".
+set_fstab_opts /home          defaults,nodev,nosuid
+set_fstab_opts /var           defaults,nodev,nosuid
+set_fstab_opts /var/tmp       defaults,nodev,nosuid,noexec
+set_fstab_opts /var/log       defaults,nodev,nosuid,noexec
+set_fstab_opts /var/log/audit defaults,nodev,nosuid,noexec
+
+### Remove cloud-init's swap file -----------------------------------------
+sudo sed -i '\#^/swap.img#d' /etc/fstab
+sudo swapoff /swap.img 2>/dev/null || true
+sudo rm -f /swap.img
+
+### GRUB kernel parameters -------------------------------------------------
+# Add AppArmor and audit params to the *existing* kernel command line rather
+# than overwriting it, so params inherited from the install (notably
+# console=ttyS0 for the serial console) survive. Idempotent: re-running won't
+# duplicate a param that's already present.
+add_grub_cmdline_params() {
+  local current param
+  current="$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"$/\1/p' /etc/default/grub | tail -n 1)"
+  for param in "$@"; do
+    case " ${current} " in
+      *" ${param} "*) ;;                                  # already present
+      *) current="${current:+${current} }${param}" ;;
+    esac
+  done
+  sudo sed -i "s#^GRUB_CMDLINE_LINUX_DEFAULT=.*#GRUB_CMDLINE_LINUX_DEFAULT=\"${current}\"#" /etc/default/grub
+}
+add_grub_cmdline_params apparmor=1 security=apparmor audit=1 audit_backlog_limit=8192
+# Regenerate grub.cfg, or the edits above never reach the running kernel.
+sudo update-grub
+
+### Optional legacy ssh-rsa support ---------------------------------------
+# Intentionally insecure; only for legacy clients that can't do
+# rsa-sha2/ed25519. Opt-in via ENABLE_LEGACY_SSH_RSA=true, off by default.
+if [ "${ENABLE_LEGACY_SSH_RSA}" = "true" ]; then
+  if ! sudo grep -qxF 'PubkeyAcceptedKeyTypes +ssh-rsa' /etc/ssh/sshd_config; then
+    echo 'PubkeyAcceptedKeyTypes +ssh-rsa' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+  fi
+fi
+
+# Give any backgrounded cloud-init work a moment to settle before Packer
+# removes this script and powers the VM down.
 sleep 20s

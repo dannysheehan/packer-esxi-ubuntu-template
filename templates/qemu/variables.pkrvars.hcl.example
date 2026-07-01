@@ -1,0 +1,19 @@
+# Optional local QEMU overrides. Copy to variables.auto.pkrvars.hcl if needed.
+
+linux_username = "packer"
+linux_password = "packer"
+
+commit_id        = "poc"
+qemu_accelerator = "kvm"
+qemu_headless    = true
+qemu_memory      = 8192   # installer VM only; 8192 avoids an intermittent overlayfs oops during install
+qemu_cpus        = 1
+qemu_disk_size   = "61440M"
+
+# Run the shared ../../scripts/ubuntu_2604 hardening script (staged either way).
+run_provisioning_script = false
+# Opt-in to the insecure ssh-rsa workaround inside that script (default off).
+enable_legacy_ssh_rsa = false
+# Full apt dist-upgrade during the build (default true). Set false for an
+# offline build or to pin an exact reproducible package set.
+update_packages = true

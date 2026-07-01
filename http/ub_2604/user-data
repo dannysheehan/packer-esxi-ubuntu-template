@@ -5,11 +5,16 @@ autoinstall:
   keyboard:
     layout: us
   identity:
+    # This identity is static, but Packer logs in over SSH using
+    # var.linux_username / var.linux_password (defaults: packer / packer). The
+    # username here and the plaintext behind the hash below MUST match those
+    # Packer variables, or the install succeeds but Packer can't connect.
+    # Change all three together. Shared by both the ESXi and QEMU builds.
     hostname: poc-ubuntu2604
     username: packer
     # Throwaway password "packer" for this disposable POC VM only - do not reuse.
     # Generated fresh with: openssl passwd -6 -salt "$(openssl rand -hex 8)" packer
-    password: $6$e5ff624c984fe732$dYpiM9KqRoAW2uITNmWCiqmi9Xr6oR.b8Xl.qvWgDJi92yoEtKTCVLHqhmCv/5U8TCq.476heiD4S50NKXB9A0
+    password: "$6$e5ff624c984fe732$dYpiM9KqRoAW2uITNmWCiqmi9Xr6oR.b8Xl.qvWgDJi92yoEtKTCVLHqhmCv/5U8TCq.476heiD4S50NKXB9A0"
   storage:
     config:
     ### CIS-driven LVM layout: separate volumes for /, /home, /var,
@@ -195,7 +200,11 @@ autoinstall:
   packages:
     - openssh-server
     - open-vm-tools
-  late-commands:
-    - sudo systemctl start open-vm-tools
-    - sudo systemctl enable ssh
-    - sudo systemctl start ssh
+  # No late-commands. They previously ran `systemctl enable/start ssh` and
+  # `start open-vm-tools`, but late-commands execute in the *installer*
+  # environment (the installed system is mounted at /target), so those acted on
+  # the installer, not the built VM - effectively no-ops. They were also
+  # redundant: `ssh.install-server: true` already enables ssh in the target, and
+  # installing the open-vm-tools package enables its service there. If a
+  # target-only command is ever needed, wrap it:
+  #   curtin in-target --target=/target -- <command>
