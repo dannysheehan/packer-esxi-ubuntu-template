@@ -411,3 +411,9 @@ you have VMRC installed) is the only way to watch installer progress live.
 
 MIT — see `LICENSE`. Fill in the copyright holder name before publishing;
 it's currently a placeholder.
+
+## AI-assisted development
+
+The maintainer has used AI tools to help develop this project and update
+its documentation. The maintainer decides which changes to merge and
+remains responsible for the project.
